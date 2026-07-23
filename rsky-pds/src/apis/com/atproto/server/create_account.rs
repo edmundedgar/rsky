@@ -240,6 +240,12 @@ pub async fn server_create_account(
     }))
 }
 
+/// True when a bring-your-own-DID create-account request is actually
+/// authenticated as the DID it's trying to create an account for.
+fn requester_matches_input_did(input_did: &str, requester: Option<&str>) -> bool {
+    Some(input_did) == requester
+}
+
 /// Validates Create Account Parameters and builds PLC Operation if needed
 pub async fn validate_inputs_for_local_pds(
     cfg: &State<ServerConfig>,
@@ -315,7 +321,7 @@ pub async fn validate_inputs_for_local_pds(
 
     match input.did {
         Some(input_did) => {
-            if input_did == requester.unwrap_or("n/a".to_string()) {
+            if !requester_matches_input_did(&input_did, requester.as_deref()) {
                 return Err(ApiError::AuthRequiredError(format!(
                     "Missing auth to create account with did: {input_did}"
                 )));
@@ -375,4 +381,30 @@ async fn format_did_and_plc_op(input: CreateAccountInput) -> Result<(String, Ope
     };
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requester_matches_input_did_accepts_the_authenticated_caller() {
+        assert!(requester_matches_input_did(
+            "did:plc:abc",
+            Some("did:plc:abc")
+        ));
+    }
+
+    #[test]
+    fn requester_matches_input_did_rejects_a_different_caller() {
+        assert!(!requester_matches_input_did(
+            "did:plc:abc",
+            Some("did:plc:other")
+        ));
+    }
+
+    #[test]
+    fn requester_matches_input_did_rejects_no_auth_at_all() {
+        assert!(!requester_matches_input_did("did:plc:abc", None));
+    }
 }
