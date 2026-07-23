@@ -18,7 +18,13 @@ async fn inner_activate_account(
     account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     let requester = auth.access.credentials.unwrap().did.unwrap();
-    assert_valid_did_documents_for_service(requester.clone()).await?;
+    // Surfaced as InvalidRequest, not the generic RuntimeError `?` would give:
+    // this can fail for reasons the caller can act on (e.g. the DID doc not
+    // listing the server's rotation key yet), and the blanket
+    // From<anyhow::Error> for ApiError conversion discards the message.
+    if let Err(err) = assert_valid_did_documents_for_service(requester.clone()).await {
+        return Err(ApiError::InvalidRequest(err.to_string()));
+    }
 
     let account = account_manager
         .get_account(
