@@ -22,7 +22,6 @@ pub static PDS_PLC_ROTATION_KEYPAIR: LazyLock<Keypair> = LazyLock::new(|| {
 pub struct AssertionContents {
     pub signing_key: Option<String>,
     pub pds_endpoint: Option<String>,
-    pub rotation_keys: Option<Vec<String>>,
 }
 
 /// Formatted xxxxx-xxxxx
@@ -109,7 +108,6 @@ pub async fn assert_valid_did_documents_for_service(did: String) -> Result<()> {
         assert_valid_doc_contents(AssertionContents {
             pds_endpoint,
             signing_key,
-            rotation_keys: Some(resolved.rotation_keys),
         })
         .await?;
     } else {
@@ -122,15 +120,12 @@ pub async fn assert_valid_doc_contents(contents: AssertionContents) -> Result<()
     let AssertionContents {
         signing_key,
         pds_endpoint,
-        rotation_keys,
     } = contents;
-    let plc_rotation_key = encode_did_key(&PDS_PLC_ROTATION_KEYPAIR.public_key());
 
-    if let Some(rotation_keys) = rotation_keys {
-        if !rotation_keys.contains(plc_rotation_key) {
-            bail!("Server rotation key not included in PLC DID data")
-        }
-    }
+    // NOTE: upstream also required rotation_keys to include the PDS's own
+    // plc_rotation_key here. That's incompatible with self-custodied
+    // rotation keys, where the PDS never holds one, so we don't enforce it.
+
     // @TODO: Move next 3 lines to a shared config context
     let port = env_int("PDS_PORT").unwrap_or(2583);
     let hostname = env_str("PDS_HOSTNAME").unwrap_or("localhost".to_owned());
