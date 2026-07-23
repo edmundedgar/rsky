@@ -1053,6 +1053,20 @@ pub async fn validate_access_token(
     })
 }
 
+/// Splits a service-auth `iss` into the issuer DID and the verification
+/// method to resolve. A bare DID with no `#service_id` (e.g. a user's own
+/// token for createAccount) defaults to `atproto`.
+fn iss_key_id(iss: &str) -> (&str, &'static str) {
+    let mut parts = iss.splitn(2, "#");
+    let did = parts.next().unwrap_or(iss);
+    let key_id = if parts.next() == Some("atproto_labeler") {
+        "atproto_label"
+    } else {
+        "atproto"
+    };
+    (did, key_id)
+}
+
 pub async fn verify_service_jwt(
     request: &Request<'_>,
     id_resolver: &State<SharedIdResolver>,
@@ -1063,30 +1077,21 @@ pub async fn verify_service_jwt(
             Some(opts_iss) if opts_iss.contains(&iss) => bail!("UntrustedIss: Untrusted issuer"),
             _ => (),
         }
-        let parts = iss.split("#").collect::<Vec<&str>>();
-        if let (Some(did), Some(service_id)) = (parts.first(), parts.get(1)) {
-            let (did, service_id) = (did.to_string(), *service_id);
-            let key_id = if service_id == "atproto_labeler" {
-                "atproto_label"
-            } else {
-                "atproto"
-            };
-            let lock = futures::executor::block_on(id_resolver.id_resolver.write());
-            let did_doc: Result<DidDocument> =
-                futures::executor::block_on(lock.did.ensure_resolve(&did, Some(force_refresh)));
-            let did_doc: DidDocument = match did_doc {
-                Err(err) => bail!("could not resolve iss did: `{err}`"),
-                Ok(res) => res,
-            };
-            match get_verification_material(&did_doc, key_id) {
+        let (did, key_id) = iss_key_id(&iss);
+        let did = did.to_string();
+        let lock = futures::executor::block_on(id_resolver.id_resolver.write());
+        let did_doc: Result<DidDocument> =
+            futures::executor::block_on(lock.did.ensure_resolve(&did, Some(force_refresh)));
+        let did_doc: DidDocument = match did_doc {
+            Err(err) => bail!("could not resolve iss did: `{err}`"),
+            Ok(res) => res,
+        };
+        match get_verification_material(&did_doc, key_id) {
+            None => bail!("missing or bad key in did doc"),
+            Some(parsed_key) => match get_did_key_from_multibase(parsed_key)? {
                 None => bail!("missing or bad key in did doc"),
-                Some(parsed_key) => match get_did_key_from_multibase(parsed_key)? {
-                    None => bail!("missing or bad key in did doc"),
-                    Some(did_key) => Ok(did_key),
-                },
-            }
-        } else {
-            bail!("could not resolve iss did")
+                Some(did_key) => Ok(did_key),
+            },
         }
     };
 
@@ -1280,5 +1285,28 @@ mod tests {
         assert!(parse_basic_auth(&format!("Basic {CREDS} extra")).is_none());
         // base64("no-colon")
         assert!(parse_basic_auth("Basic bm8tY29sb24=").is_none());
+    }
+
+    #[test]
+    fn iss_key_id_defaults_bare_did_to_atproto() {
+        // e.g. a user's own service-auth token for createAccount, which
+        // names no specific service.
+        assert_eq!(iss_key_id("did:plc:abc"), ("did:plc:abc", "atproto"));
+    }
+
+    #[test]
+    fn iss_key_id_uses_labeler_key_for_labeler_service() {
+        assert_eq!(
+            iss_key_id("did:plc:abc#atproto_labeler"),
+            ("did:plc:abc", "atproto_label")
+        );
+    }
+
+    #[test]
+    fn iss_key_id_defaults_other_service_ids_to_atproto() {
+        assert_eq!(
+            iss_key_id("did:plc:abc#bsky_appview"),
+            ("did:plc:abc", "atproto")
+        );
     }
 }
