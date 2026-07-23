@@ -1,10 +1,11 @@
 use crate::account_manager::helpers::auth::{create_service_jwt, ServiceJwtParams};
 use anyhow::{anyhow, bail, Result};
 use atrium_api::xrpc::http::HeaderMap;
-use base64ct::{Base64, Encoding};
+use base64ct::{Base64UrlUnpadded, Encoding};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use rsky_crypto::types::VerifyOptions;
 use rsky_crypto::verify::verify_signature;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
 pub struct ServiceJwtPayload {
@@ -30,7 +31,7 @@ pub async fn create_service_auth_headers(params: ServiceJwtParams) -> Result<Hea
 
 pub fn parse_b64_url_to_json(b64: &str) -> Result<JwtPayload> {
     Ok(serde_json::from_slice::<JwtPayload>(
-        Base64::decode_vec(b64)
+        Base64UrlUnpadded::decode_vec(b64)
             .map_err(|err| anyhow!(err.to_string()))?
             .as_slice(),
     )?)
@@ -56,24 +57,24 @@ where
             let parts_1 = *parts_1;
             let sig = *sig;
             let payload = parse_payload(parts_1)?;
+            // exp is seconds since epoch, per every atproto client that sends one.
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .expect("timestamp in micros since UNIX epoch")
-                .as_micros();
-            if now > payload.exp as u128 {
+                .expect("timestamp since UNIX epoch")
+                .as_secs();
+            if now > payload.exp {
                 bail!("JwtExpired: jwt expired")
             }
             if own_did.is_some() && payload.aud != own_did.unwrap() {
                 bail!("BadJwtAudience: jwt audience does not match service did")
             }
-            let msg_bytes = parts[0..2].join(".").into_bytes();
-            let sig_bytes = Base64::encode_string(sig.as_bytes())
-                .replace("=", "")
-                .into_bytes();
+            let msg_digest = Sha256::digest(parts[0..2].join(".").into_bytes());
+            let sig_bytes = Base64UrlUnpadded::decode_vec(sig)
+                .map_err(|err| anyhow!(err.to_string()))?;
             let verify_signature_with_key = |key: String| -> Result<bool> {
                 verify_signature(
                     &key,
-                    msg_bytes.as_slice(),
+                    msg_digest.as_slice(),
                     sig_bytes.as_slice(),
                     Some(VerifyOptions {
                         allow_malleable_sig: Some(true),
@@ -114,9 +115,60 @@ where
             Ok(ServiceJwtPayload {
                 iss: payload.iss,
                 aud: payload.aud,
-                exp: Some(Duration::from_micros(payload.exp)),
+                exp: Some(Duration::from_secs(payload.exp)),
             })
         }
         _ => bail!("BadJwt: poorly formatted jwt"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space_auth::sign_with_keypair;
+    use rsky_crypto::utils::encode_did_key;
+    use secp256k1::{Keypair, Secp256k1, SecretKey};
+
+    fn keypair() -> Keypair {
+        let secp = Secp256k1::new();
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x42u8; 32]).unwrap())
+    }
+
+    fn b64url(bytes: &[u8]) -> String {
+        Base64UrlUnpadded::encode_string(bytes)
+    }
+
+    // Real base64url payloads are essentially never a multiple of 4 chars, so
+    // they're missing padding a standard (non-url) base64 decoder requires.
+    #[test]
+    fn parse_payload_decodes_unpadded_base64url() {
+        let json = r#"{"iss":"did:plc:abc","aud":"did:web:test","exp":1}"#;
+        let payload = parse_payload(&b64url(json.as_bytes())).unwrap();
+        assert_eq!(payload.iss, "did:plc:abc");
+    }
+
+    #[tokio::test]
+    async fn verify_jwt_accepts_a_real_service_auth_token() {
+        let kp = keypair();
+        let did_key = encode_did_key(&kp.public_key());
+
+        let header = b64url(br#"{"typ":"JWT","alg":"ES256K"}"#);
+        let exp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let payload = b64url(
+            format!(r#"{{"iss":"did:plc:test","aud":"did:web:test","exp":{exp}}}"#).as_bytes(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig = sign_with_keypair(&kp, signing_input.as_bytes()).unwrap();
+        let jwt = format!("{signing_input}.{}", b64url(&sig));
+
+        let result = verify_jwt(jwt, Some("did:web:test".to_string()), move |_, _| {
+            Ok(did_key.clone())
+        })
+        .await;
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 }
